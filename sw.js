@@ -1,5 +1,5 @@
 /* ClearToFly – service worker : l'application s'ouvre même hors réseau (les cartes, elles, demandent une connexion) */
-const CACHE = 'cleartofly-v1';
+const CACHE = 'cleartofly-v2';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icone-192.png', './icone-512.png', './icone-180.png',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
   'https://unpkg.com/@geoman-io/leaflet-geoman-free@2.17.0/dist/leaflet-geoman.css', 'https://unpkg.com/@geoman-io/leaflet-geoman-free@2.17.0/dist/leaflet-geoman.min.js',

@@ -23,7 +23,7 @@
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;color:var(--txt);font-size:14px}
 button,input,select,textarea{font:inherit}
-header{height:54px;background:var(--navy);color:#fff;display:flex;align-items:center;gap:12px;padding:0 14px}
+header{height:54px;background:var(--navy);color:#fff;display:flex;align-items:center;gap:12px;padding:0 14px;position:relative;z-index:1700}
 .brand-wrap{display:flex;align-items:center;gap:10px}
 .brand{font-family:Montserrat,'Arial Black',system-ui,sans-serif;font-weight:800;letter-spacing:-.01em;font-size:20px;line-height:1.05}
 .brand small{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;letter-spacing:.04em}
@@ -311,6 +311,8 @@ body.guided #gResults button{background:#14181E;color:#DCE3EC}
 #mobMissions{display:none}
 @media (max-width:760px){
   header{gap:6px;padding:0 8px;overflow-x:auto}
+  .menu-list{position:fixed;top:58px;left:8px;right:8px;min-width:0;max-height:75vh;overflow:auto;z-index:3000}
+  .menu-list button{min-height:44px;font-size:15px}
   header .stats,#fileStatus,.tourBtn,.brand-wrap span,.brand-wrap small{display:none!important}
   .modeSw{margin-left:4px}.modeSw button{padding:6px 10px;font-size:12px}
   .hbtn{padding:6px 8px;font-size:12px}
@@ -335,6 +337,7 @@ body.guided #gResults button{background:#14181E;color:#DCE3EC}
   <button class="tourBtn" data-g="tour" title="Visite guidée de l'outil" aria-label="Visite guidée de l'outil">?</button>
   <div class="stats" id="stats"></div>
   <div class="spacer"></div>
+  <button class="hbtn primary" id="syncBtn" data-act="sync">☁ Se connecter</button>
   <span id="fileStatus">Base locale (ce navigateur)</span>
   <button class="hbtn" id="reconnectBtn" style="display:none">Reconnecter la base</button>
   <div class="menu">
@@ -572,7 +575,7 @@ async function idbSet(k, v){ try { const d = await idb(); await new Promise((res
 async function idbGet(k){ try { const d = await idb(); return await new Promise((res, rej) => { const r = d.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); } catch(e){ return null; } }
 function setFileStatus(txt, warn){ const el = $('#fileStatus'); el.textContent = txt; el.title = txt; el.style.color = warn ? '#ffcf7a' : ''; }
 function changed(){
-  lsSet(LS_DB, JSON.stringify(db)); dirty = true;
+  lsSet(LS_DB, JSON.stringify(db)); dirty = true; if (typeof supaSchedulePush === 'function') supaSchedulePush();
   if (fileHandle){ setFileStatus('Modifications en cours…'); clearTimeout(saveTimer); saveTimer = setTimeout(saveToFile, 1200); }
 }
 async function readHandle(h){ const f = await h.getFile(); const t = await f.text(); return {data: t.trim() ? JSON.parse(t) : emptyDb(), modified:f.lastModified}; }
@@ -2538,6 +2541,7 @@ const ACTIONS = {
   async saveNow(){ if (fileHandle) await saveToFile(); else alert("Aucune base partagée ouverte : les données restent dans ce navigateur.\nCréez ou ouvrez une base partagée pour travailler à plusieurs."); },
   downloadBase(){ download(`dronetic-missions-${today()}.json`, JSON.stringify(db), 'application/json'); },
   importMissions(){ $('#fileMissions').click(); },
+  sync(){ openSync(); },
   importLayer(){ $('#fileLayer').click(); },
   exportKmlAll(){ const z = visibleZones(); if (!z.length) return alert('Aucune mission à exporter.'); download(`dronetic-zones-${today()}.kml`, toKML(z), 'application/vnd.google-earth.kml+xml'); },
   exportGeojsonAll(){ const z = visibleZones(); if (!z.length) return alert('Aucune mission à exporter.'); download(`dronetic-zones-${today()}.geojson`, JSON.stringify(toGeoJSON(z)), 'application/geo+json'); },
@@ -2561,6 +2565,132 @@ document.addEventListener('click', e => {
 });
 window.addEventListener('beforeunload', e => { if (fileHandle && dirty){ e.preventDefault(); e.returnValue = ''; } });
 function renderAll(){ renderMap(); renderList(); renderPanel(); }
+/* =================================================================
+   SYNCHRONISATION EN LIGNE (Supabase) : missions et réglages partagés
+   entre tous les postes et téléphones de l'équipe, en temps réel.
+   Accès réservé aux comptes listés dans la table ctf_equipe (RLS).
+   ================================================================= */
+const SUPA_URL = 'https://ebwzoiluvostynialnvc.supabase.co';
+const SUPA_KEY = 'sb_publishable_iEGMZwcB0uEwGsKlok7CKg_sk-gaOXw';
+let supa = null, supaUser = null, supaChan = null, supaPushTimer = null, supaState = 'off', supaLast = null, supaErr = '', supaMember = null;
+const remoteStamp = new Map(); let remoteSetStamp = '';
+let supaLibP = null;
+function loadSupaLib(){
+  if (window.supabase?.createClient) return Promise.resolve(window.supabase);
+  return supaLibP ||= new Promise((ok, ko) => { const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js';
+    sc.onload = () => ok(window.supabase); sc.onerror = () => { supaLibP = null; ko(new Error('bibliothèque de synchronisation injoignable')); }; document.head.appendChild(sc); });
+}
+function renderSyncStatus(){
+  const b = $('#syncBtn'); if (!b) return;
+  const t = {off:'☁ Se connecter', sync:'☁ Synchronisation…', ok:'☁ Synchronisé', err:'☁ Hors ligne', deny:'☁ Accès refusé'}[supaState] || '☁';
+  b.textContent = t; b.title = supaUser ? `Connecté : ${supaUser.email}${supaLast ? ' · dernière synchro ' + new Date(supaLast).toLocaleTimeString('fr-FR') : ''}${supaErr ? ' · ' + supaErr : ''}` : 'Se connecter pour synchroniser les missions avec l\'équipe';
+  b.classList.toggle('primary', supaState === 'off'); b.style.color = supaState === 'err' || supaState === 'deny' ? '#ffcf7a' : '';
+}
+function setSync(st, err){ supaState = st; supaErr = err || ''; renderSyncStatus(); }
+async function supaInit(){
+  try {
+    const lib = await loadSupaLib();
+    supa = lib.createClient(SUPA_URL, SUPA_KEY, {auth:{persistSession:true, autoRefreshToken:true, storageKey:'ctf-auth'}});
+    supa.auth.onAuthStateChange((ev, s) => {
+      const was = supaUser?.id; supaUser = s?.user || null;
+      if (supaUser && supaUser.id !== was) supaStart();
+      if (!supaUser){ supaStop(); setSync('off'); }
+    });
+    const {data:{session}} = await supa.auth.getSession(); supaUser = session?.user || null;
+    if (supaUser) supaStart(); else setSync('off');
+  } catch(e){ setSync('err', e.message); }
+}
+async function supaStart(){
+  setSync('sync');
+  try {
+    const {data:mem, error:em} = await supa.from('ctf_equipe').select('email').limit(1);
+    if (em) throw em;
+    supaMember = !!(mem && mem.length);
+    if (!supaMember){ setSync('deny', 'ce compte n\'est pas dans l\'équipe ClearToFly'); return; }
+    await supaPull(); await supaPush();
+    if (!supaChan){
+      supaChan = supa.channel('ctf-sync')
+        .on('postgres_changes', {event:'*', schema:'public', table:'ctf_missions'}, p => supaFetchOne(p.new?.id || p.old?.id))
+        .on('postgres_changes', {event:'*', schema:'public', table:'ctf_reglages'}, () => supaPull())
+        .subscribe();
+    }
+  } catch(e){ setSync('err', e.message || String(e)); }
+}
+function supaStop(){ if (supaChan){ try { supa.removeChannel(supaChan); } catch(e){} supaChan = null; } remoteStamp.clear(); remoteSetStamp = ''; supaMember = null; }
+function applyRemote(remote){
+  const before = JSON.stringify([db.zones.map(z => z.id + z.updatedAt), db.settings?.updatedAt]);
+  db = merge(db, remote);
+  const after = JSON.stringify([db.zones.map(z => z.id + z.updatedAt), db.settings?.updatedAt]);
+  if (before !== after){
+    lsSet(LS_DB, JSON.stringify(db)); if (fileHandle){ dirty = true; clearTimeout(saveTimer); saveTimer = setTimeout(saveToFile, 1200); }
+    const ae = document.activeElement, typing = ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName) && ($('#panel').contains(ae) || $('#settingsBox')?.contains(ae));
+    renderMap(); renderList(); if (!typing) renderPanel(); if (isGuided() && !selectedId) renderGuide();
+  }
+}
+async function supaPull(){
+  if (!supa || !supaUser || !supaMember) return;
+  setSync('sync');
+  const [{data:ms, error:e1}, {data:rs, error:e2}] = await Promise.all([
+    supa.from('ctf_missions').select('id,data'), supa.from('ctf_reglages').select('id,data').eq('id', 'equipe')]);
+  if (e1 || e2){ setSync('err', (e1 || e2).message); return; }
+  (ms || []).forEach(r => remoteStamp.set(r.id, r.data?.updatedAt || ''));
+  const remote = {zones:(ms || []).map(r => r.data).filter(Boolean)};
+  if (rs && rs[0]){ remote.settings = rs[0].data; remoteSetStamp = rs[0].data?.updatedAt || ''; }
+  applyRemote(remote); supaLast = Date.now(); setSync('ok');
+}
+async function supaFetchOne(id){
+  if (!id || !supaMember) return;
+  const {data, error} = await supa.from('ctf_missions').select('id,data').eq('id', id);
+  if (error || !data || !data[0]) return;
+  remoteStamp.set(id, data[0].data?.updatedAt || ''); applyRemote({zones:[data[0].data]}); supaLast = Date.now(); setSync('ok');
+}
+async function supaPush(){
+  if (!supa || !supaUser || !supaMember) return;
+  const rows = db.zones.filter(z => (z.updatedAt || '') > (remoteStamp.get(z.id) || '')).map(z => ({id:z.id, data:z, updated_at:z.updatedAt || now()}));
+  const setRow = (db.settings?.updatedAt || '') > remoteSetStamp ? {id:'equipe', data:db.settings, updated_at:db.settings.updatedAt || now()} : null;
+  if (!rows.length && !setRow) return;
+  setSync('sync');
+  try {
+    for (let i = 0; i < rows.length; i += 20){ const part = rows.slice(i, i + 20); const {error} = await supa.from('ctf_missions').upsert(part); if (error) throw error; part.forEach(r => remoteStamp.set(r.id, r.data.updatedAt || '')); }
+    if (setRow){ const {error} = await supa.from('ctf_reglages').upsert(setRow); if (error) throw error; remoteSetStamp = setRow.data.updatedAt || ''; }
+    supaLast = Date.now(); setSync('ok');
+  } catch(e){ setSync('err', e.message || String(e)); }
+}
+function supaSchedulePush(){ if (!supaUser || !supaMember) return; clearTimeout(supaPushTimer); supaPushTimer = setTimeout(supaPush, 1500); }
+setInterval(() => { if (supaUser && supaMember && !document.hidden) supaPull().then(supaPush); }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && supaUser && supaMember) supaPull().then(supaPush); });
+window.addEventListener('online', () => { if (supaUser) supaStart(); });
+function openSync(){
+  const box = $('#settingsBox');
+  if (!supaUser) box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Synchronisation de l'équipe</h2><button class="btn small" data-syclose>✕</button></div>
+    <div class="hint">Connectez-vous avec votre compte DRONETIC : vos missions et réglages seront partagés automatiquement entre ordinateurs et téléphones de l'équipe.</div>
+    <form id="syncForm" class="grid2" style="margin-top:10px"><div class="full"><label class="f" for="syEmail">E-mail</label><input id="syEmail" type="email" autocomplete="username" required></div>
+      <div class="full"><label class="f" for="syPass">Mot de passe</label><input id="syPass" type="password" autocomplete="current-password" required></div>
+      <div class="full actions"><button class="btn on" type="submit">Se connecter</button><button class="btn" type="button" data-syforgot>Mot de passe oublié ?</button><span class="hint" id="syMsg"></span></div></form>`;
+  else box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Synchronisation de l'équipe</h2><button class="btn small" data-syclose>✕</button></div>
+    <div class="${supaState === 'ok' ? 'okbox' : 'alert'}">${supaState === 'ok' ? '✔ Synchronisé' : supaState === 'deny' ? 'Accès refusé' : supaState === 'sync' ? 'Synchronisation en cours…' : 'Hors ligne'} · connecté en tant que <b>${esc(supaUser.email)}</b>${supaLast ? '<br>Dernière synchronisation : ' + new Date(supaLast).toLocaleString('fr-FR') : ''}${supaErr ? '<br>' + esc(supaErr) : ''}</div>
+    ${supaState === 'deny' ? '<div class="hint">Ce compte existe mais n\'est pas dans l\'équipe ClearToFly. Un administrateur doit ajouter son e-mail dans la table <b>ctf_equipe</b> de Supabase.</div>' : ''}
+    <div class="hint">Les missions, pilotes, drones, contacts et réglages sont partagés en temps réel. Le modèle CERFA et les couches importées (zones UAS du SIA) restent propres à chaque appareil.</div>
+    <div class="actions"><button class="btn on" data-synow>⟳ Synchroniser maintenant</button><button class="btn danger" data-syout>Se déconnecter</button></div>`;
+  $('#settingsModal').classList.add('open');
+  box.onchange = null;
+  box.onclick = async e => {
+    if (e.target.closest('[data-syclose]')){ $('#settingsModal').classList.remove('open'); box.onclick = null; return; }
+    if (e.target.closest('[data-synow]')){ await supaStart(); openSync(); return; }
+    if (e.target.closest('[data-syout]')){ await supa.auth.signOut(); openSync(); return; }
+    if (e.target.closest('[data-syforgot]')){ const em = $('#syEmail').value.trim(); if (!em){ $('#syMsg').textContent = 'Saisissez d\'abord votre e-mail.'; return; }
+      const {error} = await supa.auth.resetPasswordForEmail(em, {redirectTo:'https://mathieugourhand-code.github.io/cleartofly/'});
+      $('#syMsg').textContent = error ? 'Échec : ' + error.message : 'Un e-mail de réinitialisation a été envoyé.'; }
+  };
+  const f = $('#syncForm');
+  if (f) f.onsubmit = async ev => { ev.preventDefault(); const msg = $('#syMsg'); msg.textContent = 'Connexion…';
+    try { if (!supa) await supaInit(); const {error} = await supa.auth.signInWithPassword({email:$('#syEmail').value.trim(), password:$('#syPass').value});
+      if (error){ msg.textContent = 'Échec : ' + (error.message === 'Invalid login credentials' ? 'e-mail ou mot de passe incorrect' : error.message); return; }
+      setTimeout(openSync, 1200);
+    } catch(err){ msg.textContent = 'Échec : ' + err.message; } };
+}
+
+supaInit();
 
 
 /* =================================================================
@@ -2858,6 +2988,9 @@ function renderGuideHome(){
     <div class="g-box"><div class="g-row" style="flex-wrap:nowrap">${gIcon('M9 18h6|M10 22h4|M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z', '#8DAEE6')}<span class="g-ct">Le saviez-vous ?</span></div><p class="g-p">${esc(tip)}</p></div>
     <div class="g-box"><span class="g-ct">Votre checklist du jour</span>
       ${G_CHECK.map((c, i) => `<label class="g-check"><input type="checkbox" data-gchk="${i}" ${chk[i] ? 'checked' : ''}>${esc(c)}</label>`).join('')}</div>
+    <div class="g-box"><span class="g-ct">Base de données de l'équipe</span>
+      <p class="g-p" style="font-size:14px">Pour retrouver vos pilotes, drones et missions sur cet appareil, importez la base de l'équipe (fichier .json).</p>
+      <div class="g-row"><button class="g-ghost" data-act="importMissions">Importer une base…</button><button class="g-ghost" data-act="openBase">Ouvrir la base partagée…</button></div></div>
     <button class="g-ghost" data-g="tour">${gIcon('M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z|M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3|M12 17h.01', '#C3CAD4', 20)} Visite guidée de l'outil complet</button>
   </aside></div>`;
 }
