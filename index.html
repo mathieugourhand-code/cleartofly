@@ -2592,6 +2592,7 @@ async function supaInit(){
     const lib = await loadSupaLib();
     supa = lib.createClient(SUPA_URL, SUPA_KEY, {auth:{persistSession:true, autoRefreshToken:true, storageKey:'ctf-auth'}});
     supa.auth.onAuthStateChange((ev, s) => {
+      if (ev === 'PASSWORD_RECOVERY') setTimeout(openNewPassword, 300);
       const was = supaUser?.id; supaUser = s?.user || null;
       if (supaUser && supaUser.id !== was) supaStart();
       if (!supaUser){ supaStop(); setSync('off'); }
@@ -2660,13 +2661,23 @@ function supaSchedulePush(){ if (!supaUser || !supaMember) return; clearTimeout(
 setInterval(() => { if (supaUser && supaMember && !document.hidden) supaPull().then(supaPush); }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && supaUser && supaMember) supaPull().then(supaPush); });
 window.addEventListener('online', () => { if (supaUser) supaStart(); });
+function openNewPassword(){
+  const box = $('#settingsBox');
+  box.innerHTML = `<h2 style="margin:0 0 8px">Choisir un nouveau mot de passe</h2>
+    <form id="npForm" class="grid2"><div class="full"><label class="f" for="npPass">Nouveau mot de passe (8 caractères minimum)</label><input id="npPass" type="password" autocomplete="new-password" minlength="8" required></div>
+    <div class="full actions"><button class="btn on" type="submit">Enregistrer</button><span class="hint" id="npMsg"></span></div></form>`;
+  $('#settingsModal').classList.add('open'); box.onclick = null;
+  $('#npForm').onsubmit = async ev => { ev.preventDefault(); const {error} = await supa.auth.updateUser({password:$('#npPass').value});
+    $('#npMsg').textContent = error ? 'Échec : ' + error.message : 'Mot de passe enregistré.'; if (!error) setTimeout(openSync, 1200); };
+}
 function openSync(){
   const box = $('#settingsBox');
   if (!supaUser) box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Synchronisation de l'équipe</h2><button class="btn small" data-syclose>✕</button></div>
     <div class="hint">Connectez-vous avec votre compte DRONETIC : vos missions et réglages seront partagés automatiquement entre ordinateurs et téléphones de l'équipe.</div>
     <form id="syncForm" class="grid2" style="margin-top:10px"><div class="full"><label class="f" for="syEmail">E-mail</label><input id="syEmail" type="email" autocomplete="username" required></div>
       <div class="full"><label class="f" for="syPass">Mot de passe</label><input id="syPass" type="password" autocomplete="current-password" required></div>
-      <div class="full actions"><button class="btn on" type="submit">Se connecter</button><button class="btn" type="button" data-syforgot>Mot de passe oublié ?</button><span class="hint" id="syMsg"></span></div></form>`;
+      <div class="full actions"><button class="btn on" type="submit">Se connecter</button><button class="btn" type="button" data-syforgot>Mot de passe oublié ?</button><button class="btn" type="button" data-sysignup>Première connexion : créer mon compte</button><span class="hint" id="syMsg"></span></div></form>
+    <div class="hint">Première connexion : saisissez votre e-mail professionnel et choisissez un mot de passe, puis cliquez sur « créer mon compte » et validez le lien reçu par e-mail. Seuls les e-mails inscrits dans l'équipe ClearToFly accèdent aux missions.</div>`;
   else box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Synchronisation de l'équipe</h2><button class="btn small" data-syclose>✕</button></div>
     <div class="${supaState === 'ok' ? 'okbox' : 'alert'}">${supaState === 'ok' ? '✔ Synchronisé' : supaState === 'deny' ? 'Accès refusé' : supaState === 'sync' ? 'Synchronisation en cours…' : 'Hors ligne'} · connecté en tant que <b>${esc(supaUser.email)}</b>${supaLast ? '<br>Dernière synchronisation : ' + new Date(supaLast).toLocaleString('fr-FR') : ''}${supaErr ? '<br>' + esc(supaErr) : ''}</div>
     ${supaState === 'deny' ? '<div class="hint">Ce compte existe mais n\'est pas dans l\'équipe ClearToFly. Un administrateur doit ajouter son e-mail dans la table <b>ctf_equipe</b> de Supabase.</div>' : ''}
@@ -2678,6 +2689,12 @@ function openSync(){
     if (e.target.closest('[data-syclose]')){ $('#settingsModal').classList.remove('open'); box.onclick = null; return; }
     if (e.target.closest('[data-synow]')){ await supaStart(); openSync(); return; }
     if (e.target.closest('[data-syout]')){ await supa.auth.signOut(); openSync(); return; }
+    if (e.target.closest('[data-sysignup]')){ const em = $('#syEmail').value.trim(), pw = $('#syPass').value;
+      if (!em || pw.length < 8){ $('#syMsg').textContent = 'Saisissez votre e-mail et un mot de passe d\'au moins 8 caractères.'; return; }
+      if (!supa) await supaInit();
+      const {data, error} = await supa.auth.signUp({email:em, password:pw, options:{emailRedirectTo:'https://mathieugourhand-code.github.io/cleartofly/'}});
+      $('#syMsg').textContent = error ? 'Échec : ' + error.message : data?.session ? 'Compte créé, vous êtes connecté.' : 'Compte créé : ouvrez l\'e-mail de confirmation reçu, puis revenez vous connecter ici.';
+      if (data?.session) setTimeout(openSync, 1200); return; }
     if (e.target.closest('[data-syforgot]')){ const em = $('#syEmail').value.trim(); if (!em){ $('#syMsg').textContent = 'Saisissez d\'abord votre e-mail.'; return; }
       const {error} = await supa.auth.resetPasswordForEmail(em, {redirectTo:'https://mathieugourhand-code.github.io/cleartofly/'});
       $('#syMsg').textContent = error ? 'Échec : ' + error.message : 'Un e-mail de réinitialisation a été envoyé.'; }
